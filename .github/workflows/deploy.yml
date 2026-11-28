@@ -1,0 +1,53 @@
+name: Deploy (platform)
+
+on:
+  workflow_call:
+    inputs:
+      environment: { type: string, required: true }
+      digest:      { type: string, required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  validate:                            # runs BEFORE the environment is touched
+    runs-on: ubuntu-latest
+    steps:
+      - name: Only known environments are allowed
+        run: |
+          case "${{ inputs.environment }}" in
+            dev|staging|prod) echo "Deploying to ${{ inputs.environment }}" ;;
+            *) echo "::error::Unknown environment '${{ inputs.environment }}'"; exit 1 ;;
+          esac
+
+  deploy:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    env:
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Verify the image was built by the PLATFORM pipeline
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow michellezengau/platform-workflows/.github/workflows/python-service.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Deploy (run the promoted image) and smoke-test
+        run: |
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker run -d --name app -p 8000:8000 "$IMAGE@$DIGEST"
+          for i in $(seq 1 20); do curl -fsS http://localhost:8000/health && exit 0; sleep 1; done
+          docker logs app; exit 1
+      - name: Record what was deployed
+        run: echo "Deployed \`$IMAGE@$DIGEST\` to **${{ inputs.environment }}**" >> "$GITHUB_STEP_SUMMARY"

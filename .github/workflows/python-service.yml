@@ -1,0 +1,111 @@
+name: Python service pipeline (platform)
+
+on:
+  workflow_call:                       # makes this workflow callable from other repos
+    inputs:
+      python-versions:
+        description: JSON list of Python versions to test
+        type: string
+        default: '["3.12"]'
+      source-dir:
+        description: Folder containing the app code
+        type: string
+        default: app
+    outputs:
+      digest:
+        description: Image digest (only set on main)
+        value: ${{ jobs.image.outputs.dige st }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # checks out the CALLING repo's code
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: python -m mypy ${{ inputs.source-dir }}
+      - name: "Platform policy: base images pinned by digest"
+        run: |
+          bad=$(grep -E '^[[:space:]]*FROM[[:space:]]' Dockerfile | grep -v '@sha256:' | grep -v '\${' || true)
+          bad_arg=$(grep -E '^[[:space:]]*ARG[[:space:]]+[A-Z_]*IMAGE=' Dockerfile | grep -v '@sha256:' || true)
+          if [ -n "$bad$bad_arg" ]; then
+            echo "::error::Base images must be pinned by digest (image@sha256:...)"
+            printf '%s\n%s\n' "$bad" "$bad_arg"
+            exit 1
+          fi
+
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJSON(inputs.python-versions) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - run: python -m pytest --junitxml=reports/junit.xml
+      - uses: actions/upload-artifact@<sha>
+        if: always()
+        with:
+          name: test-report-${{ matrix.python-version }}
+          path: reports/
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install --require-hashes -r requirements-dev.txt
+      - name: Audit runtime dependencies for known CVEs
+        run: python -m pip_audit -r requirements.txt
+      - name: Block PRs that add vulnerable dependencies
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@<sha>
+        with:
+          fail-on-severity: high
+
+  image:
+    needs: [lint, test, security]
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+    # Paste ALL the steps from your current image job here, unchanged:
+    # checkout, set image name, qemu, buildx, build (amd64), Trivy,
+    # log in, build and push (multi-arch), record digest, SBOM, both attestations
+
+  ci-passed:
+    if: always()
+    needs: [lint, test, security, image]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every job succeeded
+        run: |
+          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" == "true" ]]; then
+            echo "One or more required jobs did not succeed"
+            exit 1
+          fi
