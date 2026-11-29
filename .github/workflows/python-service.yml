@@ -14,7 +14,7 @@ on:
     outputs:
       digest:
         description: Image digest (only set on main)
-        value: ${{ jobs.image.outputs.dige st }}
+        value: ${{ jobs.image.outputs.digest }}
 
 permissions:
   contents: read
